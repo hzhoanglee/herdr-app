@@ -1,0 +1,97 @@
+name: Windows ARM64 remote installer
+on:
+  push:
+    branches: [windows-arm64-remote]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      TARGET: aarch64-pc-windows-msvc
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.95.0
+          targets: ${{ env.TARGET }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - name: Check remote launcher and app discovery
+        run: |
+          if (!(Select-String -Path src/core_bin.rs -SimpleMatch HERDR_CORE_DIRS -Quiet)) {
+            throw "Review core discovery before packaging this revision."
+          }
+          rustc --edition=2024 --test distribution/windows-arm64/remote.rs -o remote-tests.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\remote-tests.exe
+      - name: Compile ARM64 app and SSH launcher without upstream auto-updates
+        run: |
+          cargo build --locked --release --bin herdr-app --target $env:TARGET
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustc --edition=2024 --target $env:TARGET -O distribution/windows-arm64/remote.rs -o "target/$env:TARGET/release/hc.exe"
+      - name: Build per-user installer
+        run: |
+          choco install innosetup --version=6.7.1 --yes --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (cargo metadata --format-version 1 --locked --no-deps | ConvertFrom-Json).packages |
+            Where-Object name -eq 'herdr-app' | Select-Object -ExpandProperty version
+          if (!$version) { throw "Missing app version" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" distribution/windows-arm64/setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $file = Get-Item dist/Herdr-Remote-Windows-ARM64-Setup.exe
+          "$( (Get-FileHash $file).Hash )  $($file.Name)" | Set-Content "$file.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Herdr-Remote-Windows-ARM64
+          path: dist/Herdr-Remote-Windows-ARM64-Setup.exe*
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Herdr-Remote-Windows-ARM64
+      - name: Install, check ARM64 payload and uninstall on Windows on Arm
+        run: |
+          $setup = Get-Item .\Herdr-Remote-Windows-ARM64-Setup.exe
+          if ((Get-FileHash $setup).Hash -ne (Get-Content "$setup.sha256").Split(' ')[0]) {
+            throw "Installer checksum mismatch"
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\Herdr Remote"
+          $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          $proc = Start-Process $setup.FullName "$silent /HOST=smoke.invalid" -PassThru -Wait
+          if ($proc.ExitCode) { throw "Install failed: $($proc.ExitCode)" }
+          foreach ($name in 'herdr-app.exe','hc.exe') {
+            $bytes = [IO.File]::ReadAllBytes("$dir\$name")
+            $pe = [BitConverter]::ToInt32($bytes, 60)
+            if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($bytes, $pe+4) -ne 0xAA64) { throw "Wrong architecture: $name" }
+          }
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Herdr Remote.lnk'
+          if (!(Test-Path $shortcut)) { throw "Missing shortcut" }
+          $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+          if ($link.TargetPath -ne "$dir\hc.exe" -or $link.Arguments -ne '--herdr-launch smoke.invalid') {
+            throw "Invalid SSH shortcut"
+          }
+          $env:HERDR_APP_HOME = "$env:RUNNER_TEMP\herdr-smoke"
+          $version = & "$dir\herdr-app.exe" --version | Out-String
+          if ($LASTEXITCODE -or $version -notmatch '^herdr-app ') { throw "App failed: $version" }
+          $env:HERDR_REMOTE_VERSION = 'hc 0.0.0-test'
+          if ((& "$dir\hc.exe" --version) -ne $env:HERDR_REMOTE_VERSION) { throw "Discovery failed" }
+          $proc = Start-Process "$dir\unins000.exe" $silent -Wait -PassThru
+          if ($proc.ExitCode -or (Test-Path "$dir\herdr-app.exe") -or (Test-Path $shortcut)) {
+            throw "Uninstall failed"
+          }
